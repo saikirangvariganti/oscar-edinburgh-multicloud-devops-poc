@@ -1,0 +1,135 @@
+// Declarative Jenkins Pipeline - Multi-Cloud DevOps
+// Oscar Edinburgh Multi-Cloud DevOps POC
+
+pipeline {
+    agent any
+
+    environment {
+        DOCKER_REGISTRY = 'ghcr.io/saikirangvariganti'
+        APP_NAME        = 'oscar-edinburgh-app'
+        DOCKER_TAG      = "${env.BUILD_NUMBER}-${env.GIT_COMMIT?.take(7) ?: 'local'}"
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                sh 'echo "Build: ${BUILD_NUMBER} | Commit: ${GIT_COMMIT}"'
+            }
+        }
+
+        stage('Lint & Validate') {
+            parallel {
+                stage('Terraform Validate - AWS') {
+                    steps {
+                        dir('terraform/aws') {
+                            sh 'terraform init -backend=false'
+                            sh 'terraform validate'
+                            sh 'terraform fmt -check -recursive'
+                        }
+                    }
+                }
+                stage('Terraform Validate - Azure') {
+                    steps {
+                        dir('terraform/azure') {
+                            sh 'terraform init -backend=false'
+                            sh 'terraform validate'
+                        }
+                    }
+                }
+                stage('Terraform Validate - GCP') {
+                    steps {
+                        dir('terraform/gcp') {
+                            sh 'terraform init -backend=false'
+                            sh 'terraform validate'
+                        }
+                    }
+                }
+                stage('Python Lint') {
+                    steps {
+                        sh 'python -m flake8 scripts/ --max-line-length=120 || true'
+                    }
+                }
+            }
+        }
+
+        stage('Security Scan') {
+            parallel {
+                stage('Terraform Security') {
+                    steps {
+                        sh 'tfsec terraform/ --soft-fail || true'
+                    }
+                }
+                stage('Container Scan') {
+                    steps {
+                        sh "docker build -t ${DOCKER_REGISTRY}/${APP_NAME}:${DOCKER_TAG} -f docker/Dockerfile ."
+                        sh "trivy image --severity HIGH,CRITICAL ${DOCKER_REGISTRY}/${APP_NAME}:${DOCKER_TAG} || true"
+                    }
+                }
+                stage('Credential Scan') {
+                    steps {
+                        sh 'git-secrets --scan || true'
+                    }
+                }
+            }
+        }
+
+        stage('Test') {
+            steps {
+                sh 'python -m pytest tests/ -v --tb=short --junitxml=test-results.xml'
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true, testResults: 'test-results.xml'
+                }
+            }
+        }
+
+        stage('Build & Push') {
+            when {
+                branch 'main'
+            }
+            steps {
+                withCredentials([string(credentialsId: 'ghcr-token', variable: 'GHCR_TOKEN')]) {
+                    sh "echo ${GHCR_TOKEN} | docker login ghcr.io -u saikirangvariganti --password-stdin"
+                    sh "docker push ${DOCKER_REGISTRY}/${APP_NAME}:${DOCKER_TAG}"
+                    sh "docker tag ${DOCKER_REGISTRY}/${APP_NAME}:${DOCKER_TAG} ${DOCKER_REGISTRY}/${APP_NAME}:latest"
+                    sh "docker push ${DOCKER_REGISTRY}/${APP_NAME}:latest"
+                }
+            }
+        }
+
+        stage('Deploy') {
+            when {
+                branch 'main'
+            }
+            steps {
+                sh """
+                    kubectl set image deployment/${APP_NAME} \
+                        ${APP_NAME}=${DOCKER_REGISTRY}/${APP_NAME}:${DOCKER_TAG} \
+                        --namespace=production
+                    kubectl rollout status deployment/${APP_NAME} \
+                        --namespace=production --timeout=300s
+                """
+            }
+        }
+    }
+
+    post {
+        success {
+            echo 'Pipeline completed successfully'
+        }
+        failure {
+            echo 'Pipeline failed - check logs'
+        }
+        always {
+            cleanWs()
+        }
+    }
+}

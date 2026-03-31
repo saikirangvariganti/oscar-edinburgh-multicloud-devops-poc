@@ -1,0 +1,130 @@
+# GitHub Actions CI/CD Workflow
+# Oscar Edinburgh Multi-Cloud DevOps POC
+
+name: Multi-Cloud CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  DOCKER_REGISTRY: ghcr.io/saikirangvariganti
+  APP_NAME: oscar-edinburgh-app
+
+jobs:
+  validate:
+    name: Validate & Lint
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        provider: [aws, azure, gcp]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.7.0
+
+      - name: Terraform Init
+        working-directory: terraform/${{ matrix.provider }}
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        working-directory: terraform/${{ matrix.provider }}
+        run: terraform validate
+
+      - name: Terraform Format Check
+        working-directory: terraform/${{ matrix.provider }}
+        run: terraform fmt -check -recursive
+
+  security-scan:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: validate
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: tfsec Scan
+        uses: aquasecurity/tfsec-action@v1.0.0
+        with:
+          soft_fail: true
+
+      - name: Credential Scan
+        run: |
+          pip install detect-secrets
+          detect-secrets scan --all-files --exclude-files '\.git/.*' > .secrets-baseline
+          if [ -s .secrets-baseline ]; then
+            echo "WARNING: Potential secrets detected"
+            cat .secrets-baseline
+          fi
+
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    needs: validate
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Dependencies
+        run: pip install pytest pyyaml
+
+      - name: Run Tests
+        run: python -m pytest tests/ -v --tb=short
+
+  build-and-push:
+    name: Build & Push Docker
+    runs-on: ubuntu-latest
+    needs: [security-scan, test]
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: true
+          tags: |
+            ${{ env.DOCKER_REGISTRY }}/${{ env.APP_NAME }}:${{ github.sha }}
+            ${{ env.DOCKER_REGISTRY }}/${{ env.APP_NAME }}:latest
+
+  deploy:
+    name: Deploy to Kubernetes
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    if: github.ref == 'refs/heads/main'
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure kubectl
+        run: |
+          echo "Configuring kubectl for multi-cloud deployment"
+          # In production, configure kubeconfig from secrets
+
+      - name: Deploy
+        run: |
+          kubectl set image deployment/${{ env.APP_NAME }} \
+            ${{ env.APP_NAME }}=${{ env.DOCKER_REGISTRY }}/${{ env.APP_NAME }}:${{ github.sha }} \
+            --namespace=production
+          kubectl rollout status deployment/${{ env.APP_NAME }} \
+            --namespace=production --timeout=300s

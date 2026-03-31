@@ -1,0 +1,6 @@
+boto3>=1.34.0
+azure-identity>=1.15.0
+azure-mgmt-compute>=30.0.0
+google-cloud-compute>=1.15.0
+requests>=2.31.0
+pyyaml>=6.0

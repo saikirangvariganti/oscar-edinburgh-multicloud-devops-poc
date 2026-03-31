@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: oscar-edinburgh
+  labels:
+    app: oscar-edinburgh
+    environment: production
+    managed-by: terraform

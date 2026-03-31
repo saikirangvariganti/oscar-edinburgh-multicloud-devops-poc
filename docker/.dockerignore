@@ -1,0 +1,14 @@
+.git
+.gitignore
+*.md
+terraform/
+tests/
+cicd/
+monitoring/
+.github/
+__pycache__
+*.pyc
+.env
+*.tfstate
+*.tfstate.backup
+.terraform/
